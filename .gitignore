@@ -1,0 +1,26 @@
+# Локальные секреты и конфигурация окружения
+.env
+.env.*
+!.env.example
+
+# Бинарники Go и результаты локальной сборки
+/bin/
+*.exe
+*.exe~
+*.test
+*.dll
+
+# Артефакты тестов
+# cover.out намеренно НЕ игнорируется: файл покрытия сдаётся как артефакт.
+coverage.html
+cover.html
+
+# IDE и редакторы
+.idea/
+.vscode/
+*.iml
+
+# ОС
+.DS_Store
+Thumbs.db
+desktop.ini

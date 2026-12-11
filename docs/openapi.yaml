@@ -1,0 +1,823 @@
+openapi: 3.0.3
+
+info:
+  title: Система аналитики личных трат - HTTP API
+  version: 1.0.0
+  description: |
+    HTTP API Gateway системы аналитики личных трат.
+
+    Gateway принимает HTTP-запросы, проверяет JWT и транслирует вызовы
+    во внутренние gRPC-сервисы Ledger (:50051) и Auth (:50052).
+    Публичный адрес по умолчанию - `http://localhost:8080`.
+
+    Правила:
+    - защищённые эндпоинты требуют заголовок `Authorization: Bearer <jwt>`;
+    - JWT выдаёт `POST /api/auth/login`, алгоритм HS256, время жизни `JWT_TTL`;
+    - все ошибки - JSON-объект `{"error": "..."}`;
+    - коды ошибок: 400/401/404/409/413/500/503/504 (перевод gRPC-кодов в HTTP).
+
+    Контракт описан в `docs/api-contract.md`.
+
+servers:
+  - url: http://localhost:8080
+    description: Локальный запуск или docker compose
+
+tags:
+  - name: system
+    description: Проверка живости
+  - name: auth
+    description: Регистрация, логин и выпуск JWT
+  - name: budgets
+    description: Лимиты расходов по категориям
+  - name: transactions
+    description: Транзакции, импорт и экспорт CSV
+  - name: reports
+    description: Сводный отчёт и выполнение бюджетов
+
+security:
+  - bearerAuth: []
+
+paths:
+  /ping:
+    get:
+      tags: [system]
+      operationId: ping
+      summary: Проверка живости Gateway
+      description: Используется Docker healthcheck; не требует авторизации.
+      security: []
+      responses:
+        '200':
+          description: Gateway работает
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PingResponse'
+              example:
+                status: ok
+
+  /api/auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Регистрация пользователя
+      description: Пароль хранится в виде bcrypt-хэша. Email должен быть уникальным.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: user@example.com
+              password: secret123
+      responses:
+        '201':
+          description: Пользователь создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+              example:
+                user_id: 1
+                email: user@example.com
+        '400':
+          description: Невалидный JSON или ошибка валидации email/пароля
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalidEmail:
+                  value:
+                    error: email is invalid
+                shortPassword:
+                  value:
+                    error: password must be at least 8 characters
+        '409':
+          description: Email уже зарегистрирован
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: email already registered
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Вход и выпуск JWT
+      description: |
+        Возвращает подписанный HS256-токен; тот же секрет `JWT_SECRET`
+        использует Gateway для проверки подписи и срока действия.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: user@example.com
+              password: secret123
+      responses:
+        '200':
+          description: Токен выдан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+              example:
+                token: "<jwt>"
+                expires_at: '2026-12-11T18:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Неверные email или пароль
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: invalid email or password
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/budgets:
+    get:
+      tags: [budgets]
+      operationId: listBudgets
+      summary: Список бюджетов
+      description: Возвращает все заданные лимиты по категориям.
+      responses:
+        '200':
+          description: Список бюджетов
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Budget'
+              example:
+                - category: Food
+                  limit: 5000
+                  period: month
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: [budgets]
+      operationId: setBudget
+      summary: Создать или обновить бюджет категории
+      description: |
+        Upsert по категории: повторный вызов с той же категорией обновляет лимит.
+        `period` по умолчанию `month`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BudgetInput'
+            example:
+              category: Food
+              limit: 5000
+              period: month
+      responses:
+        '201':
+          description: Бюджет сохранён
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Budget'
+              example:
+                category: Food
+                limit: 5000
+                period: month
+        '400':
+          description: Невалидный JSON или ошибка валидации бюджета
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                zeroLimit:
+                  value:
+                    error: budget limit must be positive
+                emptyCategory:
+                  value:
+                    error: budget category cannot be empty
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions:
+    get:
+      tags: [transactions]
+      operationId: listTransactions
+      summary: Список транзакций
+      description: |
+        Все сохранённые транзакции. Поле `date` в этом ответе приходит
+        из PostgreSQL в формате RFC3339, например `2026-10-10T00:00:00Z`.
+      responses:
+        '200':
+          description: Список транзакций
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Transaction'
+              example:
+                - id: 1
+                  amount: 1000
+                  category: Food
+                  description: Lunch
+                  date: '2026-10-10T00:00:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: [transactions]
+      operationId: addTransaction
+      summary: Добавить транзакцию
+      description: |
+        Перед сохранением проверяется бюджет категории: если сумма расходов
+        по категории вместе с новой транзакцией превышает лимит,
+        возвращается `409 Conflict`, транзакция не сохраняется.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionInput'
+            example:
+              amount: 1000
+              category: Food
+              description: Lunch
+              date: '2026-10-10'
+      responses:
+        '201':
+          description: Транзакция создана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+              example:
+                id: 1
+                amount: 1000
+                category: Food
+                description: Lunch
+                date: '2026-10-10'
+        '400':
+          description: Невалидный JSON или ошибка валидации транзакции
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                zeroAmount:
+                  value:
+                    error: transaction amount must be greater than zero
+                emptyCategory:
+                  value:
+                    error: transaction category cannot be empty
+                invalidDate:
+                  value:
+                    error: date must be in YYYY-MM-DD format
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Превышен бюджет категории, транзакция не сохранена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: budget exceeded
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/reports/summary:
+    get:
+      tags: [reports]
+      operationId: getReportSummary
+      summary: Сводный отчёт за период
+      description: |
+        Суммы по категориям и выполнение бюджетов за период.
+        Оба параметра обязательны; отчёт кэшируется в Redis на `REPORT_CACHE_TTL`
+        (по умолчанию 30s), поэтому повторный запрос за тот же период
+        обслуживается из кэша.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: Начало периода включительно
+          schema:
+            type: string
+            format: date
+          example: '2026-10-01'
+        - name: to
+          in: query
+          required: true
+          description: Конец периода включительно
+          schema:
+            type: string
+            format: date
+          example: '2026-10-31'
+      responses:
+        '200':
+          description: Отчёт за период
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportSummary'
+              example:
+                total_amount: 1000
+                by_category:
+                  Food: 1000
+                from: '2026-10-01'
+                to: '2026-10-30'
+                budgets:
+                  - category: Food
+                    limit: 5000
+                    spent: 1000
+                    percent: 20
+        '400':
+          description: Параметры from/to не переданы или имеют неверный формат
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missingPeriod:
+                  value:
+                    error: from and to query parameters are required
+                badFormat:
+                  value:
+                    error: from must be in YYYY-MM-DD format
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions/export.csv:
+    get:
+      tags: [transactions]
+      operationId: exportTransactionsCsv
+      summary: Экспорт транзакций в CSV
+      description: |
+        Выгружает все транзакции CSV-файлом. Заголовок:
+        `id,date,amount,category,description`, дата - `YYYY-MM-DD`.
+      responses:
+        '200':
+          description: CSV-файл
+          headers:
+            Content-Type:
+              schema:
+                type: string
+              example: 'text/csv; charset=utf-8'
+            Content-Disposition:
+              schema:
+                type: string
+              example: 'attachment; filename="transactions.csv"'
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                id,date,amount,category,description
+                1,2026-10-10,1000,Food,Lunch
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/transactions/import:
+    post:
+      tags: [transactions]
+      operationId: importTransactionsCsv
+      summary: Импорт транзакций из CSV
+      description: |
+        CSV можно передать двумя способами: multipart-поле `file`
+        или тело с `Content-Type: text/csv`. Первая строка - заголовок,
+        колонки `date,amount,category,description` в любом порядке
+        (регистр заголовка не важен). Строки с ошибками не сохраняются,
+        импорт продолжается, номера ошибочных строк возвращаются в `errors`.
+        Размер ограничен `CSV_MAX_BYTES` (по умолчанию 5 MiB) - иначе `413`.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: CSV-файл с транзакциями
+          text/csv:
+            schema:
+              type: string
+            example: |
+              date,amount,category,description
+              2026-10-07,300,Transport,Metro
+              2026-10-08,1200,Entertainment,Cinema
+      responses:
+        '200':
+          description: Результат импорта
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
+              example:
+                imported: 4
+                failed: 1
+                errors:
+                  - line: 6
+                    message: transaction amount must be greater than zero
+        '400':
+          description: Пустой файл, отсутствует заголовок или неверный формат CSV
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                emptyFile:
+                  value:
+                    error: csv file is empty
+                missingFile:
+                  value:
+                    error: 'multipart field "file" is required'
+                badHeader:
+                  value:
+                    error: "csv header must contain columns date, amount, category; got \"date,sum\""
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT из `POST /api/auth/login`. Передаётся в заголовке
+        `Authorization: Bearer <token>`. Проверяется Gateway локально:
+        подпись HS256, срок действия `exp`, издатель `mipt-go-auth`.
+
+  responses:
+    BadRequest:
+      description: Невалидный JSON или ошибка валидации
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: invalid request body
+    Unauthorized:
+      description: Нет, просрочен или неверный JWT
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            missingToken:
+              value:
+                error: unauthorized
+            invalidCredentials:
+              value:
+                error: invalid email or password
+    NotFound:
+      description: Запрошенный объект не найден (gRPC NotFound)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: not found
+    Conflict:
+      description: Нарушение бизнес-правила (превышен бюджет или email уже занят)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            budgetExceeded:
+              value:
+                error: budget exceeded
+            emailAlreadyRegistered:
+              value:
+                error: email already registered
+    PayloadTooLarge:
+      description: |
+        Размер CSV превышает `CSV_MAX_BYTES` (Ledger) или общий лимит тела
+        запроса Gateway (10 MiB).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: csv file is too large
+    InternalServerError:
+      description: Внутренняя ошибка сервиса
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal server error
+    ServiceUnavailable:
+      description: |
+        Ledger или Auth недоступен (gRPC Unavailable).
+        Текст ошибки - `ledger service unavailable` или
+        `auth service unavailable` в зависимости от сервиса.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: ledger service unavailable
+
+  schemas:
+    Error:
+      type: object
+      description: Единый формат ошибки HTTP API.
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Текст ошибки для клиента
+          example: transaction amount must be greater than zero
+
+    PingResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+
+    RegisterRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          minLength: 8
+          example: secret123
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          example: secret123
+
+    UserResponse:
+      type: object
+      required: [user_id, email]
+      properties:
+        user_id:
+          type: integer
+          format: int64
+          example: 1
+        email:
+          type: string
+          format: email
+          example: user@example.com
+
+    LoginResponse:
+      type: object
+      required: [token, expires_at]
+      properties:
+        token:
+          type: string
+          description: Подписанный HS256 JWT
+          example: "<jwt>"
+        expires_at:
+          type: string
+          format: date-time
+          description: Момент истечения токена
+          example: '2026-12-11T18:00:00Z'
+
+    Budget:
+      type: object
+      required: [category, limit, period]
+      properties:
+        category:
+          type: string
+          description: Категория расходов (уникальна)
+          example: Food
+        limit:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          description: Лимит расходов, строго больше нуля
+          example: 5000
+        period:
+          type: string
+          description: Период бюджета; по умолчанию month, Ledger возвращает month
+          example: month
+
+    BudgetInput:
+      type: object
+      required: [category, limit]
+      properties:
+        category:
+          type: string
+          minLength: 1
+          example: Food
+        limit:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          example: 5000
+        period:
+          type: string
+          default: month
+          example: month
+
+    Transaction:
+      type: object
+      required: [id, amount, category, date]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        amount:
+          type: number
+          format: double
+          description: Сумма расхода, больше нуля
+          example: 1000
+        category:
+          type: string
+          example: Food
+        description:
+          type: string
+          example: Lunch
+        date:
+          type: string
+          description: |
+            Дата операции. В ответе `POST /api/transactions` - `YYYY-MM-DD`;
+            в `GET /api/transactions` драйвер PostgreSQL отдаёт RFC3339.
+          example: '2026-10-10'
+
+    TransactionInput:
+      type: object
+      required: [amount, category, date]
+      properties:
+        amount:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          description: Сумма расхода, строго больше нуля
+          example: 1000
+        category:
+          type: string
+          minLength: 1
+          example: Food
+        description:
+          type: string
+          example: Lunch
+        date:
+          type: string
+          format: date
+          description: Дата в формате YYYY-MM-DD
+          example: '2026-10-10'
+
+    ReportSummary:
+      type: object
+      required: [total_amount, by_category, from, to, budgets]
+      properties:
+        total_amount:
+          type: number
+          format: double
+          example: 1000
+        by_category:
+          type: object
+          description: Сумма расходов по категориям
+          additionalProperties:
+            type: number
+            format: double
+          example:
+            Food: 1000
+        from:
+          type: string
+          format: date
+          example: '2026-10-01'
+        to:
+          type: string
+          format: date
+          example: '2026-10-31'
+        budgets:
+          type: array
+          description: Выполнение заданных бюджетов за период
+          items:
+            $ref: '#/components/schemas/BudgetUsage'
+      example:
+        total_amount: 1000
+        by_category:
+          Food: 1000
+        from: '2026-10-01'
+        to: '2026-10-30'
+        budgets:
+          - category: Food
+            limit: 5000
+            spent: 1000
+            percent: 20
+
+    BudgetUsage:
+      type: object
+      required: [category, limit, spent, percent]
+      properties:
+        category:
+          type: string
+          example: Food
+        limit:
+          type: number
+          format: double
+          example: 5000
+        spent:
+          type: number
+          format: double
+          example: 1000
+        percent:
+          type: number
+          format: double
+          description: Процент выполнения бюджета (spent/limit*100); 0 при limit = 0
+          example: 20
+
+    ImportResult:
+      type: object
+      required: [imported, failed, errors]
+      properties:
+        imported:
+          type: integer
+          format: int32
+          description: Количество успешно импортированных строк
+          example: 4
+        failed:
+          type: integer
+          format: int32
+          description: Количество строк с ошибками
+          example: 1
+        errors:
+          type: array
+          description: Ошибки по строкам (строка не сохраняется)
+          items:
+            $ref: '#/components/schemas/RowError'
+
+    RowError:
+      type: object
+      required: [line, message]
+      properties:
+        line:
+          type: integer
+          format: int32
+          description: Номер строки CSV (1 - заголовок)
+          example: 6
+        message:
+          type: string
+          example: transaction amount must be greater than zero

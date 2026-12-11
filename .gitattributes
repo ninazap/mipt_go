@@ -1,0 +1,17 @@
+# Нормализация переводов строк: shell-скрипты и конфиги должны оставаться LF,
+# иначе entrypoint контейнера migrate ломается при клоне на Windows.
+* text=auto
+
+*.go text eol=lf
+*.proto text eol=lf
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+Makefile text eol=lf
+*.Dockerfile text eol=lf
+docker/** text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+
+*.xlsx binary
+*.png binary
