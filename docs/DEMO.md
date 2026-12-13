@@ -3,7 +3,7 @@
 Сценарий показывает путь данных: пользователь вносит траты и лимиты в Google
 Таблицу, Apps Script отправляет их в API, отчёт возвращается на лист «Отчёт».
 Скриншоты сняты на рабочей таблице примера:
-https://docs.google.com/spreadsheets/d/1A7Stz9UXGHXoENXIOjmV9j4Y1N7Cpfhx2DvnYir2Z8/edit?usp=sharing
+https://docs.google.com/spreadsheets/d/1A7Stz9UXGHXoENXi0JmV9Ij4YIN7Cpfhx2DvnYyr2Z8/edit?usp=sharing
 
 ## Что нужно
 

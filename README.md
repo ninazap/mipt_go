@@ -171,7 +171,7 @@ Cache hit: report:summary:2026-10-01:2026-10-31
 
 ## Google Таблица
 
-- Пример таблицы: https://docs.google.com/spreadsheets/d/1A7Stz9UXGHXoENXIOjmV9j4Y1N7Cpfhx2DvnYir2Z8/edit?usp=sharing
+- Пример таблицы: https://docs.google.com/spreadsheets/d/1A7Stz9UXGHXoENXi0JmV9Ij4YIN7Cpfhx2DvnYyr2Z8/edit?usp=sharing
 - Скриншоты сценария: [`docs/demo`](docs/demo) - подключение, отправка данных, лог и отчёт.
 - Apps Script: [`google-sheets/Code.gs`](google-sheets/Code.gs) - меню
   «Финансы», вход, отправка бюджетов и транзакций, импорт CSV, отчёт.
