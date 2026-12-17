@@ -18,6 +18,8 @@ const (
 	defaultGRPCListen     = ":50051"
 	defaultAuthListen     = ":50052"
 	defaultRedisAddr      = "localhost:6379"
+	defaultRedisTimeout   = 200 * time.Millisecond
+	defaultMetricsAddr    = ":9090"
 	defaultReportTTL      = 30 * time.Second
 	defaultJWTTTL         = 24 * time.Hour
 	defaultCSVMaxBytes    = 5 << 20 // 5 MiB
@@ -41,6 +43,8 @@ type Ledger struct {
 	RedisAddr      string
 	RedisDB        int
 	RedisPassword  string
+	RedisTimeout   time.Duration
+	MetricsAddr    string
 	ReportCacheTTL time.Duration
 	CSVMaxBytes    int64
 	CSVWorkers     int
@@ -80,6 +84,10 @@ func LoadLedger() (Ledger, error) {
 	if err != nil {
 		return Ledger{}, err
 	}
+	redisTimeout, err := durationEnv("REDIS_TIMEOUT", defaultRedisTimeout)
+	if err != nil {
+		return Ledger{}, err
+	}
 	maxBytes, err := int64Env("CSV_MAX_BYTES", defaultCSVMaxBytes)
 	if err != nil {
 		return Ledger{}, err
@@ -97,6 +105,8 @@ func LoadLedger() (Ledger, error) {
 		RedisAddr:      getEnv("REDIS_ADDR", defaultRedisAddr),
 		RedisDB:        intEnvOrZero("REDIS_DB"),
 		RedisPassword:  os.Getenv("REDIS_PASSWORD"),
+		RedisTimeout:   redisTimeout,
+		MetricsAddr:    getEnv("METRICS_ADDR", defaultMetricsAddr),
 		ReportCacheTTL: ttl,
 		CSVMaxBytes:    maxBytes,
 		CSVWorkers:     workers,

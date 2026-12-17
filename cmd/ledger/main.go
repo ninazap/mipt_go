@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -28,7 +29,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	ledgerService, closeFn, err := app.New(ctx, cfg)
+	ledgerService, metrics, closeFn, err := app.NewWithMetrics(ctx, cfg)
 	if err != nil {
 		log.Fatalf("ledger: failed to initialize service: %v", err)
 	}
@@ -37,6 +38,26 @@ func main() {
 			log.Printf("ledger: failed to close resources: %v", err)
 		}
 	}()
+
+	if cfg.MetricsAddr != "" {
+		metricsServer := &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           metrics.Handler(),
+			ReadHeaderTimeout: 2 * time.Second,
+		}
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = metricsServer.Shutdown(shutdownCtx)
+		}()
+		go func() {
+			log.Printf("ledger: metrics server started on %s", cfg.MetricsAddr)
+			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("ledger: metrics server failed: %v", err)
+			}
+		}()
+	}
 
 	server := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(loggingInterceptor),

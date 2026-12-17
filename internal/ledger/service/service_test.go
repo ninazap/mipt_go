@@ -9,6 +9,11 @@ import (
 	"github.com/ninazap/mipt_go/internal/ledger/service"
 )
 
+// testCtx - контекст запроса с идентификатором владельца данных.
+func testCtx() context.Context {
+	return domain.WithUserID(context.Background(), 1)
+}
+
 // fakeBudgetRepository - in-memory реализация domain.BudgetRepository.
 type fakeBudgetRepository struct {
 	budgets map[string]domain.Budget
@@ -54,11 +59,27 @@ type fakeTransactionRepository struct {
 	transactions []domain.Transaction
 	nextID       int64
 	err          error
+	budgets      *fakeBudgetRepository
 }
 
+// Add имитирует атомарную проверку лимита: в PostgreSQL она выполняется
+// в транзакции с блокировкой строки бюджета.
 func (r *fakeTransactionRepository) Add(_ context.Context, transaction domain.Transaction) (domain.Transaction, error) {
 	if r.err != nil {
 		return domain.Transaction{}, r.err
+	}
+	if r.budgets != nil {
+		if budget, ok := r.budgets.budgets[transaction.Category]; ok {
+			var spent float64
+			for _, existing := range r.transactions {
+				if existing.Category == transaction.Category {
+					spent += existing.Amount
+				}
+			}
+			if spent+transaction.Amount > budget.Limit {
+				return domain.Transaction{}, domain.ErrBudgetExceeded
+			}
+		}
 	}
 	r.nextID++
 	transaction.ID = r.nextID
@@ -105,7 +126,7 @@ func (r *fakeTransactionRepository) SummaryByCategory(_ context.Context, from, t
 
 func newTestService(options ...service.Options) (service.Service, *fakeBudgetRepository, *fakeTransactionRepository) {
 	budgets := newFakeBudgetRepository()
-	transactions := &fakeTransactionRepository{}
+	transactions := &fakeTransactionRepository{budgets: budgets}
 	opts := service.Options{CSVWorkers: 4, CSVMaxBytes: 1 << 20}
 	if len(options) > 0 {
 		opts = options[0]
@@ -113,8 +134,18 @@ func newTestService(options ...service.Options) (service.Service, *fakeBudgetRep
 	return service.New(budgets, transactions, opts), budgets, transactions
 }
 
+func TestServiceRequiresUser(t *testing.T) {
+	ledgerService, _, _ := newTestService()
+	if err := ledgerService.SetBudget(context.Background(), domain.Budget{Category: "Food", Limit: 100}); !errors.Is(err, domain.ErrUserIDRequired) {
+		t.Fatalf("expected ErrUserIDRequired, got %v", err)
+	}
+	if _, err := ledgerService.ListBudgets(context.Background()); !errors.Is(err, domain.ErrUserIDRequired) {
+		t.Fatalf("expected ErrUserIDRequired, got %v", err)
+	}
+}
+
 func TestAddTransactionBudgetExceeded(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, repo := newTestService()
 
 	if err := ledgerService.SetBudget(ctx, domain.Budget{Category: "Food", Limit: 5000.0, Period: "month"}); err != nil {
@@ -157,7 +188,7 @@ func TestAddTransactionBudgetExceeded(t *testing.T) {
 }
 
 func TestAddTransactionWithoutBudget(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService()
 
 	tx := domain.Transaction{Amount: 1000.0, Category: "Transport", Description: "Metro", Date: "2025-01-01"}
@@ -167,7 +198,7 @@ func TestAddTransactionWithoutBudget(t *testing.T) {
 }
 
 func TestAddTransactionValidation(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, repo := newTestService()
 
 	tests := []struct {
@@ -202,7 +233,7 @@ func TestAddTransactionValidation(t *testing.T) {
 }
 
 func TestSetBudgetValidation(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, budgets, _ := newTestService()
 
 	err := ledgerService.SetBudget(ctx, domain.Budget{Category: "", Limit: -100.0})
@@ -243,7 +274,7 @@ func TestSetBudgetValidation(t *testing.T) {
 }
 
 func TestGetReportSummary(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService()
 
 	if err := ledgerService.SetBudget(ctx, domain.Budget{Category: "Food", Limit: 1000.0}); err != nil {
@@ -289,7 +320,7 @@ func TestGetReportSummary(t *testing.T) {
 }
 
 func TestGetReportSummaryInvalidPeriod(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService()
 
 	tests := []struct {
@@ -317,7 +348,7 @@ func TestGetReportSummaryInvalidPeriod(t *testing.T) {
 }
 
 func TestServicePropagatesRepositoryError(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, budgets, _ := newTestService()
 	budgets.err = errors.New("storage is unavailable")
 

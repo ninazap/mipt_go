@@ -19,31 +19,38 @@ import (
 	"github.com/ninazap/mipt_go/internal/storage"
 )
 
-// New собирает Ledger: открывает подключение к PostgreSQL, создаёт репозитории,
-// опционально подключает Redis-кэш и возвращает готовый сервис, функцию
-// закрытия ресурсов и ошибку.
+// New собирает Ledger без доступа к метрикам кэша.
+func New(ctx context.Context, cfg config.Ledger) (service.Service, func() error, error) {
+	ledgerService, _, closeFn, err := NewWithMetrics(ctx, cfg)
+	return ledgerService, closeFn, err
+}
+
+// NewWithMetrics собирает Ledger: открывает подключение к PostgreSQL, создаёт
+// репозитории, опционально подключает Redis-кэш и возвращает готовый сервис,
+// счётчики кэша, функцию закрытия ресурсов и ошибку.
 //
 // Миграции внутри фабрики не выполняются: их применяет отдельный шаг (goose).
-func New(ctx context.Context, cfg config.Ledger) (service.Service, func() error, error) {
+func NewWithMetrics(ctx context.Context, cfg config.Ledger) (service.Service, *cache.Metrics, func() error, error) {
 	log.Println("Connecting to database...")
 	database, err := storage.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	log.Println("Successfully connected to database")
 
 	var budgets domain.BudgetRepository = pg.NewBudgetRepository(database)
 	var transactions domain.TransactionRepository = pg.NewTransactionRepository(database)
+	metrics := cache.NewMetrics()
 
 	closers := make([]func() error, 0, 1)
-	redisClient, err := cache.New(ctx, cfg.RedisAddr, cfg.RedisDB, cfg.RedisPassword)
+	redisClient, err := cache.New(ctx, cfg.RedisAddr, cfg.RedisDB, cfg.RedisPassword, cfg.RedisTimeout)
 	if err != nil {
 		// Кэш опционален: без Redis сервис продолжает работать с базой.
 		log.Printf("Warning: Failed to connect to Redis: %v", err)
 		log.Println("Running without cache...")
 	} else {
-		budgets = cached.NewBudgetRepository(budgets, redisClient, cfg.ReportCacheTTL)
-		transactions = cached.NewTransactionRepository(transactions, redisClient, cfg.ReportCacheTTL)
+		budgets = cached.NewBudgetRepository(budgets, redisClient, cfg.ReportCacheTTL, metrics)
+		transactions = cached.NewTransactionRepository(transactions, redisClient, cfg.ReportCacheTTL, metrics)
 		closers = append(closers, redisClient.Close)
 	}
 
@@ -64,5 +71,5 @@ func New(ctx context.Context, cfg config.Ledger) (service.Service, func() error,
 		}
 		return errors.Join(closeErrors...)
 	}
-	return ledgerService, closeFn, nil
+	return ledgerService, metrics, closeFn, nil
 }

@@ -33,6 +33,9 @@ type csvRow struct {
 
 // ExportTransactionsCSV выгружает транзакции в CSV (id,date,amount,category,description).
 func (s *ledgerService) ExportTransactionsCSV(ctx context.Context) ([]byte, error) {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return nil, err
+	}
 	transactions, err := s.transactions.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list transactions: %w", err)
@@ -69,6 +72,9 @@ func (s *ledgerService) ExportTransactionsCSV(ctx context.Context) ([]byte, erro
 // правило бюджета проверялось на актуальных данных. Строки с ошибками
 // не сохраняются и попадают в отчёт с номерами строк.
 func (s *ledgerService) ImportTransactionsCSV(ctx context.Context, data []byte) (*domain.ImportResult, error) {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("invalid csv: %w", domain.NewValidationError("csv file is empty"))
 	}
@@ -90,14 +96,11 @@ func (s *ledgerService) ImportTransactionsCSV(ctx context.Context, data []byte) 
 			addImportError(result, row.line, row.err.Error())
 			continue
 		}
-		if err := s.checkBudget(ctx, row.transaction); err != nil {
+		if _, err := s.transactions.Add(ctx, row.transaction); err != nil {
 			if errors.Is(err, domain.ErrBudgetExceeded) {
 				addImportError(result, row.line, "budget exceeded")
 				continue
 			}
-			return nil, err
-		}
-		if _, err := s.transactions.Add(ctx, row.transaction); err != nil {
 			return nil, fmt.Errorf("failed to add transaction: %w", err)
 		}
 		result.Imported++

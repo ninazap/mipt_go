@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/ninazap/mipt_go/contracts/ledgerpb"
@@ -59,6 +60,11 @@ func (s *stubService) ImportTransactionsCSV(_ context.Context, _ []byte) (*domai
 }
 
 var _ service.Service = (*stubService)(nil)
+
+// userCtx имитирует входящий gRPC-контекст от Gateway с идентификатором пользователя.
+func userCtx() context.Context {
+	return metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-user-id", "1"))
+}
 
 func TestToStatusError(t *testing.T) {
 	tests := []struct {
@@ -123,12 +129,34 @@ func TestToStatusError(t *testing.T) {
 	}
 }
 
+func TestUserMetadataRequired(t *testing.T) {
+	server := New(&stubService{})
+	cases := []struct {
+		name string
+		ctx  context.Context
+	}{
+		{name: "missing metadata", ctx: context.Background()},
+		{name: "empty user id", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-user-id", ""))},
+		{name: "zero user id", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-user-id", "0"))},
+		{name: "invalid user id", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-user-id", "abc"))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := server.ListBudgets(tc.ctx, &ledgerpb.ListBudgetsRequest{})
+			statusValue, ok := status.FromError(err)
+			if !ok || statusValue.Code() != codes.Unauthenticated {
+				t.Fatalf("expected Unauthenticated, got %v", err)
+			}
+		})
+	}
+}
+
 func TestSetBudgetValidationMapping(t *testing.T) {
 	server := New(&stubService{
 		setBudgetErr: errors.Join(domain.NewValidationError("budget limit must be positive")),
 	})
 
-	_, err := server.SetBudget(context.Background(), &ledgerpb.SetBudgetRequest{
+	_, err := server.SetBudget(userCtx(), &ledgerpb.SetBudgetRequest{
 		Budget: &ledgerpb.Budget{Category: "Food", Limit: 0},
 	})
 	statusValue, ok := status.FromError(err)
@@ -145,7 +173,7 @@ func TestAddTransactionSuccessMapping(t *testing.T) {
 		addTransaction: domain.Transaction{ID: 42, Amount: 100, Category: "Food", Description: "Lunch", Date: "2026-10-10"},
 	})
 
-	response, err := server.AddTransaction(context.Background(), &ledgerpb.AddTransactionRequest{
+	response, err := server.AddTransaction(userCtx(), &ledgerpb.AddTransactionRequest{
 		Transaction: &ledgerpb.Transaction{Amount: 100, Category: "Food", Description: "Lunch", Date: "2026-10-10"},
 	})
 	if err != nil {
@@ -172,7 +200,7 @@ func TestGetReportSummaryMapping(t *testing.T) {
 		},
 	})
 
-	response, err := server.GetReportSummary(context.Background(), &ledgerpb.GetReportSummaryRequest{
+	response, err := server.GetReportSummary(userCtx(), &ledgerpb.GetReportSummaryRequest{
 		From: "2026-10-01",
 		To:   "2026-10-30",
 	})
@@ -196,7 +224,7 @@ func TestImportTransactionsCSVMapping(t *testing.T) {
 		},
 	})
 
-	response, err := server.ImportTransactionsCSV(context.Background(), &ledgerpb.ImportTransactionsCSVRequest{
+	response, err := server.ImportTransactionsCSV(userCtx(), &ledgerpb.ImportTransactionsCSVRequest{
 		Data: []byte("date,amount,category,description\n"),
 	})
 	if err != nil {

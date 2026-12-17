@@ -68,6 +68,9 @@ func New(budgets domain.BudgetRepository, transactions domain.TransactionReposit
 }
 
 func (s *ledgerService) SetBudget(ctx context.Context, budget domain.Budget) error {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return err
+	}
 	if err := budget.Validate(); err != nil {
 		return fmt.Errorf("invalid budget: %w", err)
 	}
@@ -78,6 +81,9 @@ func (s *ledgerService) SetBudget(ctx context.Context, budget domain.Budget) err
 }
 
 func (s *ledgerService) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return nil, err
+	}
 	budgets, err := s.budgets.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list budgets: %w", err)
@@ -92,42 +98,28 @@ func (s *ledgerService) ListBudgets(ctx context.Context) ([]domain.Budget, error
 }
 
 func (s *ledgerService) AddTransaction(ctx context.Context, transaction domain.Transaction) (domain.Transaction, error) {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return domain.Transaction{}, err
+	}
 	if err := validateTransaction(transaction); err != nil {
 		return domain.Transaction{}, fmt.Errorf("invalid transaction: %w", err)
 	}
-	if err := s.checkBudget(ctx, transaction); err != nil {
-		return domain.Transaction{}, err
-	}
+	// Add атомарно проверяет лимит и вставляет трату в одной транзакции
+	// PostgreSQL: строка бюджета блокируется через SELECT ... FOR UPDATE.
 	saved, err := s.transactions.Add(ctx, transaction)
 	if err != nil {
+		if errors.Is(err, domain.ErrBudgetExceeded) {
+			return domain.Transaction{}, err
+		}
 		return domain.Transaction{}, fmt.Errorf("failed to add transaction: %w", err)
 	}
 	return saved, nil
 }
 
-// checkBudget применяет бизнес-правило бюджета: сумма расходов по категории
-// вместе с новой транзакцией не должна превышать лимит. Если бюджет
-// для категории не задан, ограничение не применяется.
-func (s *ledgerService) checkBudget(ctx context.Context, transaction domain.Transaction) error {
-	budget, err := s.budgets.GetByCategory(ctx, transaction.Category)
-	if errors.Is(err, domain.ErrBudgetNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("failed to check budget: %w", err)
-	}
-
-	spent, err := s.transactions.SumByCategory(ctx, transaction.Category)
-	if err != nil {
-		return fmt.Errorf("failed to calculate spent amount: %w", err)
-	}
-	if spent+transaction.Amount > budget.Limit {
-		return domain.ErrBudgetExceeded
-	}
-	return nil
-}
-
 func (s *ledgerService) ListTransactions(ctx context.Context) ([]domain.Transaction, error) {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return nil, err
+	}
 	transactions, err := s.transactions.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list transactions: %w", err)
@@ -139,6 +131,9 @@ func (s *ledgerService) ListTransactions(ctx context.Context) ([]domain.Transact
 }
 
 func (s *ledgerService) GetReportSummary(ctx context.Context, from, to string) (*domain.ReportSummary, error) {
+	if _, err := domain.RequireUserID(ctx); err != nil {
+		return nil, err
+	}
 	fromTime, err := domain.ParseDate(from)
 	if err != nil {
 		return nil, fmt.Errorf("invalid report period: %w", domain.NewValidationError("from must be in YYYY-MM-DD format"))

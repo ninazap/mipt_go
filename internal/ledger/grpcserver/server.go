@@ -9,14 +9,39 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/ninazap/mipt_go/contracts/ledgerpb"
 	"github.com/ninazap/mipt_go/internal/ledger/domain"
 	"github.com/ninazap/mipt_go/internal/ledger/service"
 )
+
+// metadataUserIDKey - ключ gRPC-metadata с идентификатором пользователя.
+// Gateway выставляет его после проверки JWT.
+const metadataUserIDKey = "x-user-id"
+
+// userContext извлекает x-user-id из входящей metadata и кладёт его в контекст.
+// Без идентификатора пользователя Ledger не отдаёт и не меняет данные.
+func userContext(ctx context.Context) (context.Context, error) {
+	incoming, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "x-user-id metadata is required")
+	}
+	values := incoming.Get(metadataUserIDKey)
+	if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
+		return nil, status.Error(codes.Unauthenticated, "x-user-id metadata is required")
+	}
+	userID, err := strconv.ParseInt(strings.TrimSpace(values[0]), 10, 64)
+	if err != nil || userID <= 0 {
+		return nil, status.Error(codes.Unauthenticated, "x-user-id metadata is invalid")
+	}
+	return domain.WithUserID(ctx, userID), nil
+}
 
 // Server реализует ledgerpb.LedgerServiceServer поверх service.Service.
 type Server struct {
@@ -36,6 +61,10 @@ func (s *Server) Ping(_ context.Context, _ *ledgerpb.PingRequest) (*ledgerpb.Pin
 
 // SetBudget создаёт или обновляет бюджет категории.
 func (s *Server) SetBudget(ctx context.Context, request *ledgerpb.SetBudgetRequest) (*ledgerpb.SetBudgetResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	budget := domain.Budget{
 		Category: request.GetBudget().GetCategory(),
 		Limit:    request.GetBudget().GetLimit(),
@@ -49,6 +78,10 @@ func (s *Server) SetBudget(ctx context.Context, request *ledgerpb.SetBudgetReque
 
 // ListBudgets возвращает все бюджеты.
 func (s *Server) ListBudgets(ctx context.Context, _ *ledgerpb.ListBudgetsRequest) (*ledgerpb.ListBudgetsResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	budgets, err := s.service.ListBudgets(ctx)
 	if err != nil {
 		return nil, toStatusError(err)
@@ -62,6 +95,10 @@ func (s *Server) ListBudgets(ctx context.Context, _ *ledgerpb.ListBudgetsRequest
 
 // AddTransaction валидирует транзакцию, проверяет бюджет и сохраняет её.
 func (s *Server) AddTransaction(ctx context.Context, request *ledgerpb.AddTransactionRequest) (*ledgerpb.AddTransactionResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	transaction := fromProtoTransaction(request.GetTransaction())
 	saved, err := s.service.AddTransaction(ctx, transaction)
 	if err != nil {
@@ -72,6 +109,10 @@ func (s *Server) AddTransaction(ctx context.Context, request *ledgerpb.AddTransa
 
 // ListTransactions возвращает все транзакции.
 func (s *Server) ListTransactions(ctx context.Context, _ *ledgerpb.ListTransactionsRequest) (*ledgerpb.ListTransactionsResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	transactions, err := s.service.ListTransactions(ctx)
 	if err != nil {
 		return nil, toStatusError(err)
@@ -85,6 +126,10 @@ func (s *Server) ListTransactions(ctx context.Context, _ *ledgerpb.ListTransacti
 
 // GetReportSummary возвращает отчёт по расходам и бюджетам за период.
 func (s *Server) GetReportSummary(ctx context.Context, request *ledgerpb.GetReportSummaryRequest) (*ledgerpb.GetReportSummaryResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	summary, err := s.service.GetReportSummary(ctx, request.GetFrom(), request.GetTo())
 	if err != nil {
 		return nil, toStatusError(err)
@@ -109,6 +154,10 @@ func (s *Server) GetReportSummary(ctx context.Context, request *ledgerpb.GetRepo
 
 // ExportTransactionsCSV выгружает транзакции в CSV.
 func (s *Server) ExportTransactionsCSV(ctx context.Context, _ *ledgerpb.ExportTransactionsCSVRequest) (*ledgerpb.ExportTransactionsCSVResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	data, err := s.service.ExportTransactionsCSV(ctx)
 	if err != nil {
 		return nil, toStatusError(err)
@@ -118,6 +167,10 @@ func (s *Server) ExportTransactionsCSV(ctx context.Context, _ *ledgerpb.ExportTr
 
 // ImportTransactionsCSV загружает транзакции из CSV.
 func (s *Server) ImportTransactionsCSV(ctx context.Context, request *ledgerpb.ImportTransactionsCSVRequest) (*ledgerpb.ImportTransactionsCSVResponse, error) {
+	ctx, err := userContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	result, err := s.service.ImportTransactionsCSV(ctx, request.GetData())
 	if err != nil {
 		return nil, toStatusError(err)
@@ -146,6 +199,8 @@ func toStatusError(err error) error {
 		return status.Error(codes.FailedPrecondition, "budget exceeded")
 	case errors.Is(err, domain.ErrBudgetNotFound):
 		return status.Error(codes.NotFound, "budget not found")
+	case errors.Is(err, domain.ErrUserIDRequired):
+		return status.Error(codes.Unauthenticated, "user_id is required")
 	case errors.Is(err, domain.ErrPayloadTooLarge):
 		return status.Error(codes.ResourceExhausted, "csv file is too large")
 	case errors.Is(err, context.Canceled):

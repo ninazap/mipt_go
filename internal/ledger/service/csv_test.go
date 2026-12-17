@@ -12,7 +12,7 @@ import (
 )
 
 func TestExportTransactionsCSV(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService()
 
 	for _, tx := range []domain.Transaction{
@@ -45,7 +45,7 @@ func TestExportTransactionsCSV(t *testing.T) {
 }
 
 func TestImportTransactionsCSV(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, repo := newTestService()
 
 	if err := ledgerService.SetBudget(ctx, domain.Budget{Category: "Food", Limit: 100}); err != nil {
@@ -87,7 +87,7 @@ func TestImportTransactionsCSV(t *testing.T) {
 }
 
 func TestImportTransactionsCSVHeaderError(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService()
 
 	_, err := ledgerService.ImportTransactionsCSV(ctx, []byte("date,amount\n2026-01-01,10\n"))
@@ -104,7 +104,7 @@ func TestImportTransactionsCSVHeaderError(t *testing.T) {
 }
 
 func TestImportTransactionsCSVTooLarge(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService(service.Options{CSVWorkers: 2, CSVMaxBytes: 10})
 
 	_, err := ledgerService.ImportTransactionsCSV(ctx, []byte("date,amount,category,description\n2026-01-01,1,Food,ok\n"))
@@ -114,7 +114,7 @@ func TestImportTransactionsCSVTooLarge(t *testing.T) {
 }
 
 func TestImportTransactionsCSVEmpty(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, _ := newTestService()
 
 	_, err := ledgerService.ImportTransactionsCSV(ctx, nil)
@@ -128,7 +128,7 @@ func TestImportTransactionsCSVEmpty(t *testing.T) {
 }
 
 func TestImportTransactionsCSVContextCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(testCtx())
 	cancel()
 
 	ledgerService, _, repo := newTestService()
@@ -147,7 +147,7 @@ func TestImportTransactionsCSVContextCanceled(t *testing.T) {
 }
 
 func TestImportTransactionsCSVConcurrent(t *testing.T) {
-	ctx := context.Background()
+	ctx := testCtx()
 	ledgerService, _, repo := newTestService(service.Options{CSVWorkers: 8, CSVMaxBytes: 1 << 20})
 
 	var builder strings.Builder

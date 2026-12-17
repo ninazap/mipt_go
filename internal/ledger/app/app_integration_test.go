@@ -2,14 +2,18 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ninazap/mipt_go/internal/config"
 	"github.com/ninazap/mipt_go/internal/ledger/app"
 	"github.com/ninazap/mipt_go/internal/ledger/domain"
+	"github.com/ninazap/mipt_go/internal/storage"
 )
 
 // TestFactoryIntegration проверяет сборку зависимостей и работу сервиса
@@ -27,8 +31,8 @@ func TestFactoryIntegration(t *testing.T) {
 		CSVWorkers:     4,
 	}
 
-	ctx := context.Background()
-	ledgerService, closeFn, err := app.New(ctx, cfg)
+	baseCtx := context.Background()
+	ledgerService, closeFn, err := app.New(baseCtx, cfg)
 	if err != nil {
 		t.Fatalf("app.New failed: %v", err)
 	}
@@ -37,6 +41,15 @@ func TestFactoryIntegration(t *testing.T) {
 			t.Errorf("closeFn failed: %v", err)
 		}
 	}()
+
+	database, err := storage.Open(baseCtx, cfg.DatabaseURL)
+	if err != nil {
+		t.Fatalf("storage.Open failed: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	userID := createTestUser(t, database)
+	ctx := domain.WithUserID(baseCtx, userID)
 
 	category := "IT-" + time.Now().Format("150405.000000000")
 	from, to := "2099-01-01", "2099-12-31"
@@ -138,6 +151,121 @@ func TestFactoryIntegration(t *testing.T) {
 	if upsertCount != 1 {
 		t.Errorf("expected exactly one budget row after upsert, got %d", upsertCount)
 	}
+
+	t.Run("user isolation", func(t *testing.T) {
+		otherUserID := createTestUser(t, database)
+		otherCtx := domain.WithUserID(baseCtx, otherUserID)
+
+		otherBudgets, err := ledgerService.ListBudgets(otherCtx)
+		if err != nil {
+			t.Fatalf("ListBudgets for other user failed: %v", err)
+		}
+		if len(otherBudgets) != 0 {
+			t.Errorf("other user must not see someone else's budgets: %+v", otherBudgets)
+		}
+		otherTransactions, err := ledgerService.ListTransactions(otherCtx)
+		if err != nil {
+			t.Fatalf("ListTransactions for other user failed: %v", err)
+		}
+		if len(otherTransactions) != 0 {
+			t.Errorf("other user must not see someone else's transactions: %+v", otherTransactions)
+		}
+		otherSummary, err := ledgerService.GetReportSummary(otherCtx, from, to)
+		if err != nil {
+			t.Fatalf("GetReportSummary for other user failed: %v", err)
+		}
+		if otherSummary.TotalAmount != 0 || len(otherSummary.Budgets) != 0 {
+			t.Errorf("other user's report must be empty: %+v", otherSummary)
+		}
+
+		// Одинаковая категория у разных пользователей - разные бюджеты.
+		if err := ledgerService.SetBudget(otherCtx, domain.Budget{Category: category, Limit: 999, Period: "month"}); err != nil {
+			t.Fatalf("SetBudget for other user failed: %v", err)
+		}
+		ownBudgets, err := ledgerService.ListBudgets(ctx)
+		if err != nil {
+			t.Fatalf("ListBudgets for owner failed: %v", err)
+		}
+		for _, budget := range ownBudgets {
+			if budget.Category == category && budget.Limit != 100 {
+				t.Errorf("owner's budget limit changed through another user: %v", budget.Limit)
+			}
+		}
+	})
+
+	t.Run("atomic budget check under concurrency", func(t *testing.T) {
+		atomicCategory := "atomic-" + time.Now().Format("150405.000000000")
+		if err := ledgerService.SetBudget(ctx, domain.Budget{Category: atomicCategory, Limit: 100, Period: "month"}); err != nil {
+			t.Fatalf("SetBudget for atomic category failed: %v", err)
+		}
+
+		const workers = 8
+		const amount = 40.0
+		start := make(chan struct{})
+		results := make(chan error, workers)
+		var waitGroup sync.WaitGroup
+		waitGroup.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer waitGroup.Done()
+				<-start
+				_, err := ledgerService.AddTransaction(ctx, domain.Transaction{
+					Amount: amount, Category: atomicCategory, Description: "concurrent", Date: "2099-06-03",
+				})
+				results <- err
+			}()
+		}
+		close(start)
+		waitGroup.Wait()
+		close(results)
+
+		succeeded, exceeded := 0, 0
+		for err := range results {
+			switch {
+			case err == nil:
+				succeeded++
+			case errors.Is(err, domain.ErrBudgetExceeded):
+				exceeded++
+			default:
+				t.Errorf("unexpected concurrent add error: %v", err)
+			}
+		}
+		if succeeded != 2 || exceeded != workers-2 {
+			t.Errorf("expected 2 successful and %d exceeded transactions, got %d and %d",
+				workers-2, succeeded, exceeded)
+		}
+		transactions, err := ledgerService.ListTransactions(ctx)
+		if err != nil {
+			t.Fatalf("ListTransactions failed: %v", err)
+		}
+		var spent float64
+		for _, transaction := range transactions {
+			if transaction.Category == atomicCategory {
+				spent += transaction.Amount
+			}
+		}
+		if spent != 80 {
+			t.Errorf("expected spent 80 after concurrent adds, got %v", spent)
+		}
+	})
+}
+
+// createTestUser создаёт отдельного пользователя для интеграционного теста.
+func createTestUser(t *testing.T, database *sql.DB) int64 {
+	t.Helper()
+	email := fmt.Sprintf("ledger-it-%d@example.com", time.Now().UnixNano())
+	var userID int64
+	err := database.QueryRowContext(context.Background(),
+		`INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id`,
+		email, "integration-test-hash",
+	).Scan(&userID)
+	if err != nil {
+		t.Fatalf("failed to create test user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = database.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+	})
+	return userID
 }
 
 // TestFactoryRejectsUnreachableDatabase проверяет, что фабрика возвращает ошибку,

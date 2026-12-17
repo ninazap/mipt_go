@@ -11,7 +11,11 @@ HTTP API и gRPC-контракты Gateway, Ledger и Auth. Go-коды ген�
 | Ledger | gRPC | 50051 | транзакции, бюджеты, отчёты, CSV |
 | Auth | gRPC | 50052 | регистрация, логин, выпуск JWT |
 | PostgreSQL | TCP | 5432 | данные |
-| Redis | TCP | 6379 | кэш отчёта |
+| Redis | TCP | 6379 | кэш отчёта и бюджетов |
+
+Бюджеты, транзакции и отчёт принадлежат пользователю из JWT. Gateway передаёт
+`user_id` в Ledger через gRPC-metadata `x-user-id`; без него Ledger отвечает
+`Unauthenticated`, а чужие данные недоступны.
 
 ## Конфигурация (переменные окружения)
 
@@ -25,7 +29,9 @@ HTTP API и gRPC-контракты Gateway, Ledger и Auth. Go-коды ген�
 | `REDIS_ADDR` | localhost:6379 | Ledger (кэш) |
 | `REDIS_DB` | 0 | Ledger |
 | `REDIS_PASSWORD` | пусто | Ledger |
-| `REPORT_CACHE_TTL` | 30s | Ledger, TTL кэша отчёта |
+| `REDIS_TIMEOUT` | 200ms | Ledger, таймаут подключения и одной операции Redis; повторы отключены |
+| `METRICS_ADDR` | :9090 | Ledger, HTTP `/metrics` со счётчиками кэша |
+| `REPORT_CACHE_TTL` | 30s | Ledger, TTL кэша отчёта и списка бюджетов |
 | `CSV_MAX_BYTES` | 5242880 | Ledger, лимит импортируемого CSV |
 | `CSV_WORKERS` | 4 | Ledger, размер worker-pool импорта |
 | `JWT_SECRET` | обязательна | Auth (выпуск), Gateway (проверка) |
@@ -139,8 +145,10 @@ Gateway проверяет подпись и срок локально (`JWT_SEC
 ```
 
 `percent` - процент выполнения бюджета, `spent/limit*100` (0, если лимит 0).
-Отчёт кэшируется в Redis по ключу периода с TTL `REPORT_CACHE_TTL`;
-повторный запрос демонстрирует cache hit в логах Ledger.
+Отчёт кэшируется в Redis по ключу `report:summary:<user_id>:<version>:<from>:<to>`
+с TTL `REPORT_CACHE_TTL`. Версия пользователя увеличивается после новой траты,
+импорта и изменения бюджета, поэтому следующий запрос сразу видит новые данные.
+Повторный запрос без изменений обслуживается из кэша (cache hit в логах Ledger).
 
 ### `GET /api/transactions/export.csv`
 

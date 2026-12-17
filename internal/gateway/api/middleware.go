@@ -48,8 +48,8 @@ func EmailFromContext(ctx context.Context) (string, bool) {
 	return email, ok
 }
 
-// ledgerContext дополняет контекст gRPC-metadata с идентификатором
-// пользователя: Ledger может использовать его для аудита.
+// ledgerContext дополняет контекст gRPC-metadata идентификатором
+// пользователя. Ledger использует его как владельца бюджетов, трат и отчётов.
 func ledgerContext(ctx context.Context) context.Context {
 	userID, ok := UserIDFromContext(ctx)
 	if !ok {
