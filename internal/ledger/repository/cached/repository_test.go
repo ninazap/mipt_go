@@ -151,7 +151,7 @@ func (r *fakeTransactionRepository) SummaryByCategory(_ context.Context, from, t
 	return totals, nil
 }
 
-func newCachedBudgets(inner *fakeBudgetRepository, store Store) (*BudgetRepository, *cache.Metrics) {
+func newCachedBudgets(inner domain.BudgetRepository, store Store) (*BudgetRepository, *cache.Metrics) {
 	metrics := cache.NewMetrics()
 	return NewBudgetRepository(inner, store, time.Minute, metrics), metrics
 }
@@ -198,8 +198,8 @@ func TestBudgetSetInvalidatesListCache(t *testing.T) {
 	if err := repository.Set(ctx, domain.Budget{Category: "Food", Limit: 5000}); err != nil {
 		t.Fatalf("Set failed: %v", err)
 	}
-	if _, ok := store.values["budgets:all:1"]; ok {
-		t.Error("budgets cache key must be deleted after Set")
+	if got := store.ints["cache:version:1"]; got != 1 {
+		t.Errorf("expected cache version 1 after SetBudget, got %d", got)
 	}
 	budgets, err := repository.List(ctx)
 	if err != nil {
@@ -211,8 +211,79 @@ func TestBudgetSetInvalidatesListCache(t *testing.T) {
 	if inner.listCalls != 2 {
 		t.Errorf("expected 2 storage List calls after invalidation, got %d", inner.listCalls)
 	}
-	if got := store.ints["report:version:1"]; got != 1 {
-		t.Errorf("expected report version 1 after SetBudget, got %d", got)
+	if _, ok := store.values["budgets:all:1:1"]; !ok {
+		t.Error("expected budget list under new version key")
+	}
+}
+
+// blockingBudgetRepository отдаёт старый снимок бюджета после паузы, чтобы
+// воспроизвести гонку cache-aside: List прочитал БД до SetBudget, а записал
+// результат в кэш уже после него.
+type blockingBudgetRepository struct {
+	*fakeBudgetRepository
+	started chan struct{}
+	release chan struct{}
+	blocked bool
+}
+
+func (r *blockingBudgetRepository) List(_ context.Context) ([]domain.Budget, error) {
+	if !r.blocked {
+		r.blocked = true
+		close(r.started)
+		<-r.release
+		r.fakeBudgetRepository.listCalls++
+		return []domain.Budget{{Category: "Food", Limit: 5000}}, nil
+	}
+	return r.fakeBudgetRepository.List(context.Background())
+}
+
+func TestBudgetListDoesNotCacheStaleSnapshotAfterSet(t *testing.T) {
+	ctx := cacheCtx(1)
+	inner := &blockingBudgetRepository{
+		fakeBudgetRepository: &fakeBudgetRepository{budgets: map[string]domain.Budget{
+			"Food": {Category: "Food", Limit: 5000},
+		}},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	store := newMemoryStore()
+	repository, _ := newCachedBudgets(inner, store)
+
+	resultCh := make(chan []domain.Budget, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		budgets, err := repository.List(ctx)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		resultCh <- budgets
+	}()
+	<-inner.started
+
+	if err := repository.Set(ctx, domain.Budget{Category: "Food", Limit: 6000}); err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	close(inner.release)
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("first List failed: %v", err)
+	case first := <-resultCh:
+		if first[0].Limit != 5000 {
+			t.Fatalf("expected delayed old snapshot 5000, got %v", first[0].Limit)
+		}
+	}
+
+	fresh, err := repository.List(ctx)
+	if err != nil {
+		t.Fatalf("second List failed: %v", err)
+	}
+	if fresh[0].Limit != 6000 {
+		t.Errorf("stale budget snapshot was served after Set: got %v", fresh[0].Limit)
+	}
+	if inner.listCalls != 2 {
+		t.Errorf("expected fresh DB read after Set, got %d list calls", inner.listCalls)
 	}
 }
 
@@ -343,7 +414,7 @@ func TestBudgetListFallsBackOnBadCache(t *testing.T) {
 		"Food": {Category: "Food", Limit: 5000},
 	}}
 	store := newMemoryStore()
-	store.values["budgets:all:1"] = []byte("not a json")
+	store.values["budgets:all:1:0"] = []byte("not a json")
 	repository, metrics := newCachedBudgets(inner, store)
 
 	budgets, err := repository.List(ctx)
@@ -386,15 +457,14 @@ func TestCacheInvalidationErrorsAreCounted(t *testing.T) {
 	ctx := cacheCtx(1)
 	inner := &fakeBudgetRepository{budgets: make(map[string]domain.Budget)}
 	store := newMemoryStore()
-	store.deleteErr = errors.New("redis delete timeout")
 	store.incrErr = errors.New("redis incr timeout")
 	repository, metrics := newCachedBudgets(inner, store)
 
 	if err := repository.Set(ctx, domain.Budget{Category: "Food", Limit: 5000}); err != nil {
 		t.Fatalf("Set must succeed even if cache invalidation failed: %v", err)
 	}
-	if snapshot := metrics.Snapshot(); snapshot.InvalidationErrors != 2 {
-		t.Errorf("expected 2 invalidation errors, got %+v", snapshot)
+	if snapshot := metrics.Snapshot(); snapshot.InvalidationErrors != 1 {
+		t.Errorf("expected 1 invalidation error, got %+v", snapshot)
 	}
 }
 
@@ -445,7 +515,7 @@ func TestCacheKeysAreUserScoped(t *testing.T) {
 			budgetsInner.listCalls, transactionsInner.summaryCalls)
 	}
 	for _, key := range []string{
-		"budgets:all:1", "budgets:all:2",
+		"budgets:all:1:0", "budgets:all:2:0",
 		"report:summary:1:0:2025-01-01:2025-01-31",
 		"report:summary:2:0:2025-01-01:2025-01-31",
 	} {

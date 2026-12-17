@@ -6,7 +6,8 @@ FROM golang:1.26-alpine AS build
 WORKDIR /src
 
 # Та же версия goose, что используется в домашних заданиях.
-RUN CGO_ENABLED=0 go install github.com/pressly/goose/v3/cmd/goose@v3.29.0
+# GOSUMDB отключён: сборка не должна зависеть от доступности sum.golang.org.
+RUN GOSUMDB=off CGO_ENABLED=0 go install github.com/pressly/goose/v3/cmd/goose@v3.29.0
 
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates \

@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	budgetsKeyFormat = "budgets:all:%d"
-	// reportSummaryKey содержит владельца, версию и период. Любая мутация
-	// увеличивает report:version:<user>, и новые отчёты пишутся уже под новым
-	// ключом. Старые ключи доистекают по TTL; SCAN/KEYS не нужны.
+	// Версия данных пользователя входит и в отчёт, и в список бюджетов.
+	// Любая мутация увеличивает cache:version:<user>, новые значения пишутся
+	// под новым ключом. Старые ключи доистекают по TTL; SCAN/KEYS не нужны.
+	versionKeyFormat = "cache:version:%d"
+	budgetsKeyFormat = "budgets:all:%d:%d"
 	reportSummaryKey = "report:summary:%d:%d:%s:%s"
-	reportVersionKey = "report:version:%d"
 )
 
 // Store - минимальный контракт кэша; его реализует Redis-клиент.
@@ -31,7 +31,7 @@ type Store interface {
 	Incr(ctx context.Context, key string) (int64, error)
 }
 
-// versioner читает и увеличивает версию кэша отчётов пользователя.
+// versioner читает и увеличивает версию данных пользователя в кэше.
 type versioner struct {
 	store   Store
 	metrics *cache.Metrics
@@ -44,7 +44,7 @@ func newVersioner(store Store, metrics *cache.Metrics) versioner {
 // current возвращает текущую версию. Отсутствие ключа - это версия 0.
 // При ошибке Redis отчёт считается без кэша, чтобы не отдавать устаревшие данные.
 func (v versioner) current(ctx context.Context, userID int64) (int64, bool) {
-	key := fmt.Sprintf(reportVersionKey, userID)
+	key := fmt.Sprintf(versionKeyFormat, userID)
 	version, err := v.store.GetInt(ctx, key)
 	if err == nil {
 		return version, true
@@ -61,7 +61,7 @@ func (v versioner) current(ctx context.Context, userID int64) (int64, bool) {
 // сохранённые данные: она увеличивает счётчик и логируется, а старый отчёт
 // доживёт максимум до TTL.
 func (v versioner) bump(ctx context.Context, userID int64) {
-	key := fmt.Sprintf(reportVersionKey, userID)
+	key := fmt.Sprintf(versionKeyFormat, userID)
 	if _, err := v.store.Incr(ctx, key); err != nil {
 		v.metrics.RecordInvalidationError()
 		log.Printf("Cache invalidation error: %s: %v", key, err)
@@ -80,8 +80,8 @@ func (v versioner) logWriteError(key string, err error) {
 	log.Printf("Cache write error: %s: %v", key, err)
 }
 
-// BudgetRepository кэширует список бюджетов пользователя и сбрасывает кэш
-// при обновлении бюджета; изменение бюджета также увеличивает версию отчёта.
+// BudgetRepository кэширует список бюджетов пользователя. Изменение бюджета
+// увеличивает версию данных, поэтому список и отчёт сразу читаются заново.
 type BudgetRepository struct {
 	inner    domain.BudgetRepository
 	store    Store
@@ -103,7 +103,9 @@ func NewBudgetRepository(inner domain.BudgetRepository, store Store, ttl time.Du
 	}
 }
 
-// Set обновляет бюджет, сбрасывает кэш списка бюджетов и версию отчёта.
+// Set обновляет бюджет и увеличивает версию данных пользователя.
+// Новый список бюджетов и отчёт будут записаны под ключами новой версии,
+// поэтому удалять ключи и использовать SCAN не требуется.
 func (r *BudgetRepository) Set(ctx context.Context, budget domain.Budget) error {
 	userID, err := domain.RequireUserID(ctx)
 	if err != nil {
@@ -111,11 +113,6 @@ func (r *BudgetRepository) Set(ctx context.Context, budget domain.Budget) error 
 	}
 	if err := r.inner.Set(ctx, budget); err != nil {
 		return err
-	}
-	key := fmt.Sprintf(budgetsKeyFormat, userID)
-	if err := r.store.Delete(ctx, key); err != nil {
-		r.metrics.RecordInvalidationError()
-		log.Printf("Cache invalidation error: %s: %v", key, err)
 	}
 	r.versions.bump(ctx, userID)
 	return nil
@@ -136,27 +133,33 @@ func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := fmt.Sprintf(budgetsKeyFormat, userID)
-	var budgets []domain.Budget
-	if err := r.store.Get(ctx, key, &budgets); err == nil {
-		r.metrics.RecordHit()
-		log.Printf("Cache hit: %s", key)
-		return budgets, nil
-	} else if errors.Is(err, cache.ErrCacheMiss) {
-		r.metrics.RecordMiss()
-		log.Printf("Cache miss: %s", key)
-	} else {
-		r.versions.logReadError(key, err)
+	version, cacheable := r.versions.current(ctx, userID)
+	key := ""
+	if cacheable {
+		key = fmt.Sprintf(budgetsKeyFormat, userID, version)
+		var budgets []domain.Budget
+		if err := r.store.Get(ctx, key, &budgets); err == nil {
+			r.metrics.RecordHit()
+			log.Printf("Cache hit: %s", key)
+			return budgets, nil
+		} else if errors.Is(err, cache.ErrCacheMiss) {
+			r.metrics.RecordMiss()
+			log.Printf("Cache miss: %s", key)
+		} else {
+			r.versions.logReadError(key, err)
+		}
 	}
 
-	budgets, err = r.inner.List(ctx)
+	budgets, err := r.inner.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.store.Set(ctx, key, budgets, r.ttl); err != nil {
-		r.versions.logWriteError(key, err)
-	} else {
-		log.Printf("Cache set: %s (TTL: %v)", key, r.ttl)
+	if cacheable {
+		if err := r.store.Set(ctx, key, budgets, r.ttl); err != nil {
+			r.versions.logWriteError(key, err)
+		} else {
+			log.Printf("Cache set: %s (TTL: %v)", key, r.ttl)
+		}
 	}
 	return budgets, nil
 }

@@ -146,6 +146,54 @@ func TestImportTransactionsCSVContextCanceled(t *testing.T) {
 	}
 }
 
+func TestImportTransactionsCSVMalformedQuoteDoesNotPanic(t *testing.T) {
+	ctx := testCtx()
+	ledgerService, _, _ := newTestService()
+
+	// Незакрытая кавычка в первом поле: раньше FieldPos(0) паниковал.
+	data := "date,amount,category\n\"oops,10,Food\n"
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Fatalf("ImportTransactionsCSV panicked: %v", recovered)
+		}
+	}()
+	_, err := ledgerService.ImportTransactionsCSV(ctx, []byte(data))
+	if err == nil {
+		t.Fatal("expected validation error for malformed CSV, got nil")
+	}
+	var validationErr *domain.ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected domain.ValidationError, got %T: %v", err, err)
+	}
+	if !strings.Contains(validationErr.Error(), "cannot read line") {
+		t.Errorf("unexpected malformed csv error: %v", validationErr)
+	}
+}
+
+func TestImportTransactionsCSVNaNRejected(t *testing.T) {
+	ctx := testCtx()
+	ledgerService, _, repo := newTestService()
+
+	data := "date,amount,category,description\n" +
+		"2026-01-01,NaN,Food,nan\n" +
+		"2026-01-02,10,Food,ok\n"
+	result, err := ledgerService.ImportTransactionsCSV(ctx, []byte(data))
+	if err != nil {
+		t.Fatalf("ImportTransactionsCSV failed: %v", err)
+	}
+	if result.Imported != 1 || result.Failed != 1 {
+		t.Fatalf("expected imported=1 failed=1, got %d/%d (%+v)", result.Imported, result.Failed, result.Errors)
+	}
+	if len(result.Errors) != 1 || result.Errors[0].Line != 2 || !strings.Contains(result.Errors[0].Message, "finite") {
+		t.Errorf("unexpected error for NaN row: %+v", result.Errors)
+	}
+	for _, transaction := range repo.transactions {
+		if transaction.Amount != 10 {
+			t.Errorf("NaN must not be stored, got transaction %+v", transaction)
+		}
+	}
+}
+
 func TestImportTransactionsCSVConcurrent(t *testing.T) {
 	ctx := testCtx()
 	ledgerService, _, repo := newTestService(service.Options{CSVWorkers: 8, CSVMaxBytes: 1 << 20})

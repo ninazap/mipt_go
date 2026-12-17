@@ -81,7 +81,7 @@ func TestRedisCacheWithTestcontainers(t *testing.T) {
 		t.Fatalf("expected cache hit from real Redis, calls=%d", innerTransactions.summaryCalls)
 	}
 
-	// Новая трата увеличивает report:version, отчёт пересчитывается сразу,
+	// Новая трата увеличивает cache:version, отчёт пересчитывается сразу,
 	// не дожидаясь TTL.
 	if _, err := transactions.Add(ctx, domain.Transaction{Amount: 50, Category: "Food", Date: "2025-01-11"}); err != nil {
 		t.Fatalf("Add failed: %v", err)
@@ -93,9 +93,9 @@ func TestRedisCacheWithTestcontainers(t *testing.T) {
 	if afterAdd[0].Amount != 150 || innerTransactions.summaryCalls != 2 {
 		t.Fatalf("expected fresh report after Add, calls=%d", innerTransactions.summaryCalls)
 	}
-	version, err := redisClient.GetInt(ctx, "report:version:1")
+	version, err := redisClient.GetInt(ctx, "cache:version:1")
 	if err != nil || version != 1 {
-		t.Fatalf("expected report:version:1 = 1, got %d, err=%v", version, err)
+		t.Fatalf("expected cache:version:1 = 1, got %d, err=%v", version, err)
 	}
 
 	// Реальный TTL: после истечения ключа следующий запрос снова идёт в базу.

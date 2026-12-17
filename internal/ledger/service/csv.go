@@ -146,7 +146,13 @@ func (s *ledgerService) parseTransactionsCSV(ctx context.Context, data []byte) (
 			break
 		}
 		if err != nil {
-			line, _ := reader.FieldPos(0)
+			// При ошибке разбора до первого поля reader.FieldPos(0) паникует,
+			// поэтому номер строки берём из csv.ParseError.
+			line := 1
+			var parseErr *csv.ParseError
+			if errors.As(err, &parseErr) && parseErr.Line > 0 {
+				line = parseErr.Line
+			}
 			return nil, fmt.Errorf("invalid csv: %w",
 				domain.NewValidationError(fmt.Sprintf("cannot read line %d: %v", line, err)))
 		}

@@ -168,13 +168,17 @@ curl -s "$BASE/api/reports/summary?from=2026-10-01&to=2026-10-31" \
 кэша учитывают `user_id`, поэтому пользователи не видят чужие траты, бюджеты
 и отчёты.
 
-- Список бюджетов: ключ `budgets:all:<user_id>`, TTL `REPORT_CACHE_TTL` (30s).
-  После `SetBudget` ключ удаляется.
+- Список бюджетов: ключ `budgets:all:<user_id>:<version>`, TTL
+  `REPORT_CACHE_TTL` (30s).
 - Отчёт: ключ `report:summary:<user_id>:<version>:<from>:<to>`, TTL
-  `REPORT_CACHE_TTL`. Версия хранится в `report:version:<user_id>` и
+  `REPORT_CACHE_TTL`. Версия хранится в `cache:version:<user_id>` и
   увеличивается атомарным `INCR` после новой траты, успешного импорта CSV и
-  изменения бюджета. Следующий отчёт считается заново и пишется под новым
-  ключом; старые ключи доистекают по TTL. `SCAN`/`KEYS` не используются.
+  изменения бюджета. Следующий отчёт и список бюджетов считаются заново и
+  пишутся под новым ключом; старые ключи доистекают по TTL. `SCAN`/`KEYS` и
+  удаление ключей не используются, поэтому гонка cache-aside не оставляет
+  старый список бюджетов.
+- Инвалидация выполняется после успешной записи в PostgreSQL. Если `INCR`
+  не прошёл, ошибка учитывается и логируется, а старые ключи живут не дольше TTL.
 - Redis - оптимизация: у go-redis по умолчанию DialTimeout 5s, Read/WriteTimeout
   3s и 3 повтора. Здесь таймаут подключения и каждой операции 200 мс
   (`REDIS_TIMEOUT`), `MaxRetries` отключён, `ContextTimeoutEnabled` включён.
@@ -195,7 +199,7 @@ curl -s "$BASE/api/reports/summary?from=2026-10-01&to=2026-10-31" \
 Cache miss: report:summary:3:2:2026-10-01:2026-10-31
 Cache set: report:summary:3:2:2026-10-01:2026-10-31 (TTL: 30s)
 Cache hit: report:summary:3:2:2026-10-01:2026-10-31
-Cache invalidation error: report:version:3: ...
+Cache invalidation error: cache:version:3: ...
 ```
 
 ## Google Таблица
