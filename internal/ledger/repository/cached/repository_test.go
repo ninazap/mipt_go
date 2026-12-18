@@ -358,6 +358,34 @@ func TestReportInvalidatedByNewTransaction(t *testing.T) {
 	}
 }
 
+func TestBatchAddsBumpVersionOnce(t *testing.T) {
+	ctx := cacheCtx(1)
+	inner := &fakeTransactionRepository{}
+	store := newMemoryStore()
+	repository, _ := newCachedTransactions(inner, store)
+	batchCtx := domain.WithDeferredVersionBump(ctx)
+
+	for i := 0; i < 5; i++ {
+		if _, err := repository.Add(batchCtx, domain.Transaction{Amount: 10, Category: "Food", Date: "2025-01-10"}); err != nil {
+			t.Fatalf("batch Add failed: %v", err)
+		}
+	}
+	if got := store.ints["cache:version:1"]; got != 0 {
+		t.Fatalf("batch Add must not bump version per row, got %d", got)
+	}
+	repository.InvalidateTransactions(ctx)
+	if got := store.ints["cache:version:1"]; got != 1 {
+		t.Fatalf("expected one version bump after batch, got %d", got)
+	}
+	// Обычный Add по-прежнему инвалидирует отчёт сразу.
+	if _, err := repository.Add(ctx, domain.Transaction{Amount: 10, Category: "Food", Date: "2025-01-11"}); err != nil {
+		t.Fatalf("single Add failed: %v", err)
+	}
+	if got := store.ints["cache:version:1"]; got != 2 {
+		t.Errorf("expected single Add to bump version, got %d", got)
+	}
+}
+
 func TestReportInvalidatedByBudgetChange(t *testing.T) {
 	ctx := cacheCtx(1)
 	innerTransactions := &fakeTransactionRepository{transactions: []domain.Transaction{

@@ -88,6 +88,17 @@ func (s *ledgerService) ImportTransactionsCSV(ctx context.Context, data []byte) 
 	}
 
 	result := &domain.ImportResult{Errors: make([]domain.ImportError, 0)}
+	batchCtx := domain.WithDeferredVersionBump(ctx)
+	savedAny := false
+	defer func() {
+		// Версия кэша увеличивается один раз после импорта, даже если он
+		// прервался после нескольких сохранённых строк.
+		if savedAny {
+			if invalidator, ok := s.transactions.(domain.TransactionVersionInvalidator); ok {
+				invalidator.InvalidateTransactions(context.WithoutCancel(ctx))
+			}
+		}
+	}()
 	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -96,7 +107,7 @@ func (s *ledgerService) ImportTransactionsCSV(ctx context.Context, data []byte) 
 			addImportError(result, row.line, row.err.Error())
 			continue
 		}
-		if _, err := s.transactions.Add(ctx, row.transaction); err != nil {
+		if _, err := s.transactions.Add(batchCtx, row.transaction); err != nil {
 			if errors.Is(err, domain.ErrBudgetExceeded) {
 				addImportError(result, row.line, "budget exceeded")
 				continue
@@ -104,6 +115,7 @@ func (s *ledgerService) ImportTransactionsCSV(ctx context.Context, data []byte) 
 			return nil, fmt.Errorf("failed to add transaction: %w", err)
 		}
 		result.Imported++
+		savedAny = true
 	}
 	return result, nil
 }

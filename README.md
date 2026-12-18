@@ -74,8 +74,8 @@ CSV-экспорт отдаёт `text/csv` с колонками `id,date,amount
 
 Redis кэширует отчёт (`report:summary:<uid>:<version>:<from>:<to>`) и список
 бюджетов (`budgets:all:<uid>:<version>`) с TTL `REPORT_CACHE_TTL`. Версия
-`cache:version:<uid>` растёт через `INCR` после траты, импорта и изменения
-бюджета. Redis необязателен: при его недоступности запрос обслуживает
+`cache:version:<uid>` растёт через `INCR` после траты, импорта (один раз на
+файл) и изменения бюджета. Redis необязателен: при его недоступности запрос обслуживает
 PostgreSQL. Счётчики hit, miss, read/write errors и ошибок инвалидации -
 на `METRICS_ADDR` (`/metrics`); в compose:
 `docker compose exec ledger wget -qO- http://127.0.0.1:9090/metrics`.

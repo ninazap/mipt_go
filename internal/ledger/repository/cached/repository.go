@@ -176,6 +176,7 @@ type TransactionRepository struct {
 }
 
 var _ domain.TransactionRepository = (*TransactionRepository)(nil)
+var _ domain.TransactionVersionInvalidator = (*TransactionRepository)(nil)
 
 // NewTransactionRepository оборачивает репозиторий транзакций кэшем отчётов.
 func NewTransactionRepository(inner domain.TransactionRepository, store Store, ttl time.Duration, metrics *cache.Metrics) *TransactionRepository {
@@ -189,6 +190,8 @@ func NewTransactionRepository(inner domain.TransactionRepository, store Store, t
 }
 
 // Add сохраняет транзакцию и увеличивает версию отчёта пользователя.
+// В пакетном импорте (domain.WithDeferredVersionBump) версия не меняется:
+// импорт вызывает InvalidateTransactions один раз после всех строк.
 func (r *TransactionRepository) Add(ctx context.Context, transaction domain.Transaction) (domain.Transaction, error) {
 	userID, err := domain.RequireUserID(ctx)
 	if err != nil {
@@ -198,8 +201,19 @@ func (r *TransactionRepository) Add(ctx context.Context, transaction domain.Tran
 	if err != nil {
 		return domain.Transaction{}, err
 	}
-	r.versions.bump(ctx, userID)
+	if !domain.DeferredVersionBump(ctx) {
+		r.versions.bump(ctx, userID)
+	}
 	return saved, nil
+}
+
+// InvalidateTransactions один раз увеличивает версию данных после импорта.
+func (r *TransactionRepository) InvalidateTransactions(ctx context.Context) {
+	userID, err := domain.RequireUserID(ctx)
+	if err != nil {
+		return
+	}
+	r.versions.bump(ctx, userID)
 }
 
 // List возвращает список транзакций пользователя.

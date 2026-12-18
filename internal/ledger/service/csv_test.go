@@ -194,6 +194,52 @@ func TestImportTransactionsCSVNaNRejected(t *testing.T) {
 	}
 }
 
+// invalidatingTransactionRepository считает вызовы пакетной инвалидации.
+type invalidatingTransactionRepository struct {
+	*fakeTransactionRepository
+	invalidations int
+}
+
+func (r *invalidatingTransactionRepository) InvalidateTransactions(_ context.Context) {
+	r.invalidations++
+}
+
+func TestImportTransactionsCSVBumpsVersionOnce(t *testing.T) {
+	ctx := testCtx()
+	budgets := newFakeBudgetRepository()
+	repo := &invalidatingTransactionRepository{
+		fakeTransactionRepository: &fakeTransactionRepository{budgets: budgets},
+	}
+	ledgerService := service.New(budgets, repo, service.Options{CSVWorkers: 2, CSVMaxBytes: 1 << 20})
+
+	data := "date,amount,category,description\n" +
+		"2026-01-01,10,Food,one\n" +
+		"2026-01-02,20,Food,two\n"
+	result, err := ledgerService.ImportTransactionsCSV(ctx, []byte(data))
+	if err != nil {
+		t.Fatalf("ImportTransactionsCSV failed: %v", err)
+	}
+	if result.Imported != 2 {
+		t.Fatalf("expected 2 imported, got %d", result.Imported)
+	}
+	if repo.invalidations != 1 {
+		t.Errorf("expected one version bump for the whole import, got %d", repo.invalidations)
+	}
+
+	// Импорт без сохранённых строк не должен увеличивать версию.
+	bad := "date,amount,category\n2026-01-03,abc,Food\n"
+	result, err = ledgerService.ImportTransactionsCSV(ctx, []byte(bad))
+	if err != nil {
+		t.Fatalf("ImportTransactionsCSV with bad rows failed: %v", err)
+	}
+	if result.Imported != 0 || result.Failed != 1 {
+		t.Fatalf("unexpected result for bad import: %+v", result)
+	}
+	if repo.invalidations != 1 {
+		t.Errorf("empty import must not bump version, got %d calls", repo.invalidations)
+	}
+}
+
 func TestImportTransactionsCSVConcurrent(t *testing.T) {
 	ctx := testCtx()
 	ledgerService, _, repo := newTestService(service.Options{CSVWorkers: 8, CSVMaxBytes: 1 << 20})
